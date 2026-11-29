@@ -1,4 +1,4 @@
-import { RolandMidi, addrToInt } from './midi.js';
+import { RolandMidi, addrToInt, intToAddr } from './midi.js';
 import * as store from './store.js';
 import { findRolandFiles, buildDefsFromSwf, parsePresets } from './extract.js';
 import { createVirtualDevice, scratchPresets } from './demo.js';
@@ -362,12 +362,164 @@ function renderLibrary() {
   for (const it of items) {
     if (f && !(`${it.no} ${it.name} ${it.cat || ''}`.toLowerCase().includes(f))) continue;
     const active = state.source.kind === state.tab && state.source.index === it.i;
-    list.append(el('li', { class: active ? 'active' : '', onclick: () => pickPatch(state.tab, it.i) },
-      el('span', { class: 'no' }, it.no), el('span', {}, it.name || '(empty)'), it.cat ? el('span', { class: 'cat' }, it.cat) : null));
+    const row = el('li', { class: active ? 'active' : '', onclick: () => pickPatch(state.tab, it.i) },
+      el('span', { class: 'no' }, it.no), el('span', {}, it.name || '(empty)'), it.cat ? el('span', { class: 'cat' }, it.cat) : null);
+    if (state.tab === 'user' && canArrange()) makeArrangeable(row, it, !f);
+    list.append(row);
   }
 }
 
+// ---------------------------------------------------------------- move and copy user memories
+// Only once every name is loaded, so the list on screen is the unit's whole list.
+const canArrange = () => state.connected && !!DEVICE.commands.patchMap && !state.arranging
+  && state.namesReady && state.userNames.length === DEVICE.memory.userCount;
+
+let memFrom = null; // memory being dragged
+function makeArrangeable(row, it, draggable) {
+  row.append(el('button', {
+    type: 'button', class: 'row-more', title: 'Move or copy…', 'aria-label': `Move or copy ${it.no} ${it.name}`,
+    onclick: (e) => { e.stopPropagation(); openMemDlg(it.i); },
+  }, '⋯'));
+  if (!draggable) return; // a filtered list does not show what is between two rows
+  row.draggable = true;
+  const clear = () => row.classList.remove('drop-above', 'drop-below');
+  const below = (e) => { const r = row.getBoundingClientRect(); return e.clientY > r.top + r.height / 2; };
+  row.addEventListener('dragstart', (e) => {
+    memFrom = it.i; row.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', it.no);
+  });
+  row.addEventListener('dragend', () => { memFrom = null; row.classList.remove('dragging'); });
+  row.addEventListener('dragover', (e) => {
+    if (memFrom === null) return;
+    e.preventDefault(); clear(); row.classList.add(below(e) ? 'drop-below' : 'drop-above');
+  });
+  row.addEventListener('dragleave', clear);
+  row.addEventListener('drop', (e) => {
+    if (memFrom === null) return;
+    e.preventDefault(); clear();
+    const gap = it.i + (below(e) ? 1 : 0);
+    moveMemory(memFrom, memFrom < gap ? gap - 1 : gap);
+  });
+}
+
+// Timing found on a real GT-1: a message sent right after the reply to a read can be dropped (50 ms
+// is enough), and the unit ignores requests for up to a second while it stores a copied patch.
+const AFTER_READ = 150;
+const AFTER_STORE = 1300;
+
+// Run one move/copy at a time, with the list locked meanwhile.
+async function arrange(work) {
+  if (!canArrange()) return;
+  state.arranging = true;
+  renderLibrary();
+  setConn('busy', 'Working…');
+  try {
+    flushSend();
+    await work();
+  } catch (e) {
+    toast(e.message, true);
+    readUserNames(); // show what the unit really has
+  } finally {
+    state.arranging = false;
+    if (state.connected) setConn('on', connLabel());
+    render();
+  }
+}
+
+async function readOrder() {
+  const { patchMap } = DEVICE.commands;
+  const count = DEVICE.memory.userCount;
+  const got = await midi.rq1(patchMap, count * 2);
+  const at = addrToInt(patchMap);
+  const order = Array.from({ length: count }, (_, i) => got.get(at + 2 * i) * 128 + got.get(at + 2 * i + 1));
+  if (order.some((id) => Number.isNaN(id)) || new Set(order).size !== count) throw new Error(`The ${DEVICE.name} sent an incomplete memory order`);
+  return order;
+}
+
+async function writeOrder(order) {
+  const { patchMap, patchMapPart, patchMapApply } = DEVICE.commands;
+  const at = addrToInt(patchMap);
+  const answer = waitForData(patchMapApply, 3000);
+  answer.catch(() => {}); // reported by the await below
+  for (let i = 0; i < order.length; i += patchMapPart) {
+    midi.dt1(intToAddr(at + 2 * i), order.slice(i, i + patchMapPart).flatMap((id) => [(id >> 7) & 127, id & 127]));
+    await sleep(100);
+  }
+  midi.dt1(patchMapApply, [0]);
+  if (await answer !== 0) throw new Error(`The ${DEVICE.name} did not accept the new order`);
+}
+
+// First data byte the unit sends to this address by itself.
+function waitForData(addr, timeoutMs) {
+  const at = addrToInt(addr);
+  return new Promise((resolve, reject) => {
+    const done = () => { clearTimeout(timer); midi.removeEventListener('dt1', on); };
+    const on = (e) => { if (e.detail.start === at) { done(); resolve(e.detail.bytes.get(at)); } };
+    const timer = setTimeout(() => { done(); reject(new Error(`The ${DEVICE.name} did not confirm the change`)); }, timeoutMs);
+    midi.addEventListener('dt1', on);
+  });
+}
+
+function moveMemory(from, to) {
+  if (from === to) return;
+  const shift = (list) => { const l = list.slice(); l.splice(to, 0, ...l.splice(from, 1)); return l; };
+  arrange(async () => {
+    const order = shift(await readOrder());
+    await sleep(AFTER_READ);
+    await writeOrder(order);
+    await sleep(600);
+    // The unit can answer "done" without doing it, so check the result.
+    if ((await readOrder()).some((id, i) => id !== order[i])) throw new Error('The memories were not reordered as expected');
+    const { index, kind } = state.source;
+    const names = state.userNames;
+    state.userNames = shift(names);
+    // The unit stays on the same memory number, which now holds another patch: follow the loaded one.
+    if (kind === 'user') {
+      const now = shift(names.map((_, i) => i)).indexOf(index);
+      if (now !== index) await followPatch(now);
+    }
+    toast(`Moved “${names[from]}” to ${DEVICE.memory.userLabel(to)}`);
+  });
+}
+
+// Point the unit at memory n without losing unsaved edits: selecting reloads the edit buffer,
+// so the sound being edited is sent back afterwards.
+async function followPatch(n) {
+  loadSeq++;
+  const patch = await readTemp();
+  await sleep(AFTER_READ);
+  state.pendingSelect = n;
+  midi.dt1(DEVICE.memory.currentPatch, [(n >> 7) & 127, n & 127]);
+  await sleep(250);
+  state.patch = patch;
+  state.source = userSource(n);
+  await sendWholePatch();
+  setTimeout(() => { if (state.pendingSelect === n) state.pendingSelect = null; }, 1000);
+}
+
+function copyMemory(from, to) {
+  if (from === to) return;
+  arrange(async () => {
+    midi.dt1(DEVICE.commands.patchCopy, [(from >> 7) & 127, from & 127, (to >> 7) & 127, to & 127]);
+    await sleep(AFTER_STORE);
+    const [src, dst] = [await readUserPatchDirect(from), await readUserPatchDirect(to)];
+    if (Object.keys(src.values).some((k) => src.values[k] !== dst.values[k])) throw new Error('The copy does not match the original');
+    state.userNames[to] = src.name;
+    toast(`Copied “${src.name}” to ${DEVICE.memory.userLabel(to)}`);
+  });
+}
+
+function openMemDlg(from) {
+  const label = (i) => `${DEVICE.memory.userLabel(i)}  ${state.userNames[i] ?? ''}`;
+  $('#memDlgTitle').textContent = label(from);
+  $('#memSlot').replaceChildren(...state.userNames.map((_, i) => el('option', { value: i, disabled: i === from, selected: i === (from ? from - 1 : 1) }, label(i))));
+  $('#memDlg').dataset.from = from;
+  $('#memDlg').returnValue = ''; // so Esc never reuses an earlier choice
+  $('#memDlg').showModal();
+}
+
 async function pickPatch(kind, i) {
+  if (state.arranging) return;
   try {
     if (kind === 'user') {
       if (!state.connected) return;
@@ -410,6 +562,7 @@ async function readUserPatchDirect(n) {
 }
 
 async function sendWholePatch() {
+  await sleep(AFTER_READ);
   for (const [addr, data] of state.patch.chunks()) { midi.dt1(addr, data); await sleep(15); }
 }
 
@@ -448,6 +601,7 @@ async function selectUserPatch(n) {
 let namesSeq = 0;
 async function readUserNames() {
   const my = ++namesSeq;
+  state.namesReady = false;
   const names = [];
   state.userNames = names;
   const { user, userCount } = DEVICE.memory;
@@ -467,6 +621,7 @@ async function readUserNames() {
     names[n] = name;
     if (state.tab === 'user' && n % 10 === 9) renderLibrary();
   }
+  state.namesReady = true;
   renderLibrary();
 }
 
@@ -836,6 +991,13 @@ async function main() {
       render();
       toast(`Written to ${DEVICE.memory.userLabel(n)}`);
     } catch (e) { toast(e.message, true); }
+  });
+
+  $('#memDlg').addEventListener('close', () => {
+    const from = +$('#memDlg').dataset.from;
+    const to = +$('#memSlot').value;
+    if ($('#memDlg').returnValue === 'move') moveMemory(from, to);
+    if ($('#memDlg').returnValue === 'copy') copyMemory(from, to);
   });
 
   window.addEventListener('beforeunload', () => { if (state.connected) try { midi.dt1(DEVICE.commands.editorMode, [0]); } catch { /* closing */ } });

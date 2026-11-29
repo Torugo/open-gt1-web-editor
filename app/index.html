@@ -80,6 +80,22 @@
     </form>
   </dialog>
 
+  <dialog id="memDlg" class="dlg">
+    <form method="dialog">
+      <h3 id="memDlgTitle"></h3>
+      <label>User memory
+        <select id="memSlot"></select>
+      </label>
+      <p class="muted"><b>Move</b> puts the patch there and shifts the ones in between. Nothing is lost.<br>
+        <b>Copy</b> overwrites the patch that is there now.</p>
+      <menu>
+        <button value="cancel" class="btn">Cancel</button>
+        <button value="copy" class="btn">Copy (overwrite)</button>
+        <button value="move" class="btn primary">Move</button>
+      </menu>
+    </form>
+  </dialog>
+
   <dialog id="settingsDlg" class="dlg wide">
     <form method="dialog">
       <h3>MIDI connection</h3>

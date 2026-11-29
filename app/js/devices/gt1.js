@@ -87,6 +87,12 @@ export const GT1 = {
     editorLevel: [0x7f, 0x00, 0x00, 0x00],     // read on connect
     editorMode: [0x7f, 0x00, 0x00, 0x01],      // 01 on connect, 00 on exit
     patchWrite: [0x7f, 0x00, 0x01, 0x04],      // [hi, lo] of the user memory to store into
+    patchCopy: [0x7f, 0x00, 0x01, 0x00],       // [00, source, 00, destination] user memories
+    // Order of the user memories: [hi, lo] of the patch ID at each position. Write it in parts,
+    // then write 00 to patchMapApply; the unit answers at that address with 00 when it worked.
+    patchMap: [0x7f, 0x70, 0x00, 0x00],
+    patchMapPart: 50,                          // entries per message
+    patchMapApply: [0x7f, 0x71, 0x00, 0x00],
   },
 
   // ---- patch layout -------------------------------------------------------------------------

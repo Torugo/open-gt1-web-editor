@@ -85,6 +85,25 @@ export function createVirtualDevice(factory) {
   for (let n = 0; n < memory.userCount; n++) put(memory.user(n), randomPatch(factory, n));
   copy(memory.user(0), TEMP);
   mem.set(patchNo, 0); mem.set(patchNo + 1, 0);
+  const mapAt = commands.patchMap ? addrToInt(commands.patchMap) : -1;
+  let order = Array.from({ length: memory.userCount }, (_, i) => i);
+  const storeOrder = () => order.forEach((id, i) => { mem.set(mapAt + 2 * i, id >> 7); mem.set(mapAt + 2 * i + 1, id & 127); });
+  if (commands.patchMap) storeOrder();
+  // Rearrange the memories to match the order list written before; returns false if it is not valid.
+  function applyOrder() {
+    const next = order.map((_, i) => mem.get(mapAt + 2 * i) * 128 + mem.get(mapAt + 2 * i + 1));
+    if (new Set(next).size !== order.length || next.some((id) => !order.includes(id))) { storeOrder(); return false; }
+    const byId = new Map(order.map((id, n) => {
+      const b = addrToInt([...memory.user(n), 0, 0]);
+      return [id, Array.from({ length: memory.patchSpan }, (_, i) => mem.get(b + i))];
+    }));
+    next.forEach((id, n) => {
+      const b = addrToInt([...memory.user(n), 0, 0]);
+      byId.get(id).forEach((v, i) => { if (v === undefined) mem.delete(b + i); else mem.set(b + i, v); });
+    });
+    order = next;
+    return true;
+  }
 
   const input = { id: 'demo-in', name: `Demo ${devName} (simulated)`, onmidimessage: null };
   // Answer asynchronously like real MIDI, but without timers (browsers throttle them in background tabs)
@@ -105,6 +124,8 @@ export function createVirtualDevice(factory) {
         const n = data[0] * 128 + (data[1] ?? 0);
         if (addr === patchNo) copy(memory.user(n), TEMP); // select patch
         if (addr === addrToInt(commands.patchWrite)) copy(TEMP, memory.user(n)); // write patch
+        if (commands.patchCopy && addr === addrToInt(commands.patchCopy)) copy(memory.user(n), memory.user(data[2] * 128 + data[3]));
+        if (commands.patchMap && addr === addrToInt(commands.patchMapApply)) dt1(addr, [applyOrder() ? 0 : 1]);
       } else if (d[cmdAt] === 0x11) {
         const size = addrToInt(d.slice(cmdAt + 5, cmdAt + 9));
         for (let s = 0; s < size; s += 128) {
