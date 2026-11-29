@@ -18,6 +18,8 @@
 
     <div class="actions">
       <button id="btnWrite" class="btn primary" disabled title="Store the current sound into a user memory on the GT-1">Write…</button>
+      <button id="btnXfer" class="btn" disabled title="Copy a user memory to another, or swap two">Copy / Swap…</button>
+      <button id="btnUndoXfer" class="btn" hidden>Undo</button>
       <button id="btnImport" class="btn" title="Open a .tsl liveset file">Import .tsl</button>
       <button id="btnExport" class="btn" title="Save the current patch as a .tsl file">Export .tsl</button>
       <input id="fileInput" type="file" accept=".tsl,.json" hidden>
@@ -78,6 +80,30 @@
         <button value="ok" class="btn primary">Write</button>
       </menu>
     </form>
+  </dialog>
+
+  <dialog id="xferDlg" class="dlg">
+    <form method="dialog">
+      <h3>Copy or swap memories</h3>
+      <label>From
+        <select id="xferFrom"></select>
+      </label>
+      <label>To
+        <select id="xferTo"></select>
+      </label>
+      <label class="check"><input type="radio" name="xferMode" value="copy" checked>&nbsp;Copy: the “To” memory is replaced</label>
+      <label class="check"><input type="radio" name="xferMode" value="swap">&nbsp;Swap: both memories exchange contents</label>
+      <p id="xferSummary" class="muted"></p>
+      <menu>
+        <button value="cancel" class="btn">Cancel</button>
+        <button value="ok" id="xferApply" class="btn primary">Apply</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="busyDlg" class="dlg">
+    <h3 id="busyTitle"></h3>
+    <p id="busyText" class="muted"></p>
   </dialog>
 
   <dialog id="settingsDlg" class="dlg wide">
