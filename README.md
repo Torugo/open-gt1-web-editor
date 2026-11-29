@@ -22,12 +22,12 @@ No GT-1 at hand? **Try the demo first** on the setup screen runs the editor agai
 - Live editing of every patch parameter: all chain blocks, types, sub types and master settings
 - Effect chain in a simple (IN → pedals → OUT) or full view, with on/off LEDs and drag to reorder
 - Hover hints with the real pedal or amp each effect models ([list](docs/effects.md))
-- User memories U01–U99: load, and **Write** the current sound into one
+- User memories U01–U99: load, **Write** the current sound into one, drag to reorder, or move/copy with **⋯**
 - Factory presets, `.tsl` import and export
 - Follows changes made on the unit itself, including pedal and assign movements
 - Demo mode with a simulated GT-1 and random patches
 
-Not rebuilt yet: system settings, tuner, CTL/EXP assign editor, copy/move between memories.
+Not rebuilt yet: system settings, tuner, CTL/EXP assign editor.
 Tested on a real GT-1 with Chrome on Windows. Firefox and Safari lack the Web MIDI support it needs.
 
 ## Run it yourself

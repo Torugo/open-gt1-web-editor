@@ -54,7 +54,7 @@ All are written with DT1 unless noted.
 | `7F 00 00 00` | editor_comunication_level | read 1 byte | Read on connect | verified |
 | `7F 00 00 01` | editor_comunication_mode | `01` / `00` | Editor mode on (connect) / off (exit) | verified |
 | `7F 00 00 02` | running_mode | 1 byte | | known |
-| `7F 00 01 00` | patch_copy | 4 bytes | Copy one memory to another | known |
+| `7F 00 01 00` | patch_copy | `00 src 00 dst` | Copy a memory over another (0–98 = U01–U99; a preset works as the source, tested with 99 = P01). The edit buffer does not work as either side. | verified |
 | `7F 00 01 04` | patch_write | `hi lo` of the user memory | Store the edit buffer into that memory | verified |
 | `7F 00 02 00`–`0A` | tuner_multi_mode_str_1…6_pitch | 2 bytes each | Per-string tuner pitch | known |
 | `7F 00 05 00` | tuner_single_mode_pitch | 2 bytes | Tuner pitch | known |
@@ -65,8 +65,8 @@ All are written with DT1 unless noted.
 | `7F 01 00 03` | patch_clear | 1 byte | | known |
 | `7F 01 00 04` | patch_initialize | 1 byte | | known |
 | `7F 01 00 07` | manual_sw | 1 byte | | known |
-| `7F 70 00 00` | patch_map | read | Patch map | known |
-| `7F 71 00 00` | update_patch_map | 1 byte | | known |
+| `7F 70 00 00` | patch_map | 99 × `hi lo` (198 bytes), read and write | Order of the user memories: the patch ID at each position | verified |
+| `7F 71 00 00` | update_patch_map | `00` | Apply the order written to patch_map; the unit answers DT1 here with `00` | verified |
 
 ## Sequences
 
@@ -90,6 +90,20 @@ stored until a write.
 
 **Store into user memory *n*:** DT1 `7F 00 01 04` = `hi lo` of *n*. This stores the edit buffer.
 
+**Copy memory *s* over memory *d*:** DT1 `7F 00 01 00` = `00 s 00 d`. The edit buffer is not touched.
+
+**Reorder the user memories:**
+
+1. RQ1 `7F 70 00 00`, 198 bytes: the current order. The IDs stay with the patches, so after a
+   reorder the list is no longer 0, 1, 2…; always start from what the unit sends.
+2. DT1 the new order in two parts: positions 0–49 at `7F 70 00 00`, 50–98 at `7F 70 00 64`.
+3. DT1 `7F 71 00 00` = `00`. The answer comes after about 60 ms.
+4. Read the list again: the unit can answer `00` without applying it (see below).
+
+No patch data is sent. The current patch *number* and the edit buffer stay as they were, so the number
+may now point at another patch. To follow the loaded one, select its new number and send the edit
+buffer back (selecting reloads it).
+
 **Load a whole patch into the edit buffer** (factory preset, `.tsl` file): DT1 in the original app's
 24 chunks: `60 00 <b2> <b3>` with these offsets and lengths:
 
@@ -108,6 +122,16 @@ stored until a write.
   wave assign on FX2 tremolo depth), the unit streams the moving value to its edit-buffer address,
   about 30 DT1 messages a second. The editor updates only that knob and never redraws the page for
   these.
+
+## Timing (found on hardware)
+
+- **Pause after a read.** A message sent right after the reply to an RQ1 can be dropped: an order list
+  written with no pause was ignored, although the unit still answered `00`. 50 ms was enough; the
+  editor waits 150 ms.
+- **Busy after a copy.** For up to about a second after patch_copy the unit ignores requests. The editor
+  waits 1.3 s before it checks the result.
+- **Editor mode first.** With editor mode off, the unit did not answer a read of the current patch number
+  after power-up, and ignored patch_write.
 
 ## Parameter values
 
@@ -142,6 +166,8 @@ ports. Everything above was read from the Flash file's ActionScript bytecode:
 | SysEx framing, checksum | `SystemExclusive.createSysExAddress`, `SystemExclusive.getCheckSum` |
 | Editor mode on/off | `SystemExclusive.setEditorComunicationnMode`, `ToneCentralLogic` |
 | Read/write chunks | `SystemExclusive.blockParameterSetting` |
+| Reorder memories | `SideAreaLogic.sortPatchMap`, `SystemExclusive.setPatchMap` |
+| Copy a memory | `SystemExclusive.patchCopy` (never called by the original app) |
 | Store into memory | `SelectWritePatchNoPopup.selectedPatchNoList` → `commandWriteFunc` |
 | Memory addresses | `AddressMap.getPatchAddress`, `_assets/data/addressmap_gt.json` |
 | Byte offset of every parameter | `TemporaryParams.setData` |
