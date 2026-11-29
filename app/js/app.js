@@ -41,6 +41,8 @@ const state = {
   file: [],               // patches from an imported .tsl
   fileName: '',
   activeKnob: null,
+  quiet: false,           // true while a copy/swap runs: unsolicited messages from the unit are ignored
+  undo: null,             // last copy/swap, so it can be undone: { label, entries, expect }
 };
 const midi = new RolandMidi();
 
@@ -63,6 +65,7 @@ function setConn(kind, text) {
   $('#connDot').className = 'dot ' + kind;
   $('#connText').textContent = text;
   $('#btnWrite').disabled = !state.connected;
+  $('#btnXfer').disabled = !state.connected;
   $('#btnConnect').textContent = state.connected && !state.demo ? 'Re-sync' : `Connect ${DEVICE.name}`;
   $('#btnDemo').textContent = state.demo ? 'New demo' : 'Try demo';
   document.body.classList.toggle('demo', !!state.demo);
@@ -409,8 +412,8 @@ async function readUserPatchDirect(n) {
   return Patch.fromImage(image);
 }
 
-async function sendWholePatch() {
-  for (const [addr, data] of state.patch.chunks()) { midi.dt1(addr, data); await sleep(15); }
+async function sendWholePatch(patch = state.patch) {
+  for (const [addr, data] of patch.chunks()) { midi.dt1(addr, data); await sleep(15); }
 }
 
 // Each new patch pick bumps this; an older load that is still running then gives up,
@@ -470,6 +473,149 @@ async function readUserNames() {
   renderLibrary();
 }
 
+// ---------------------------------------------------------------- copy / swap memories
+// A memory is written the way the original app does it: load the patch into the edit buffer, then
+// store the edit buffer into the memory (patchWrite). Only operations verified on a real unit are used.
+const STORE_MS = 300; // pause after a store, so the unit has finished before the next command
+
+async function readSlotName(n) {
+  const nameLen = DEVICE.patch.nameKeys.length;
+  const [n2, n3] = GT.addr[DEVICE.patch.nameKeys[0]];
+  const at = [...DEVICE.memory.user(n), n2, n3];
+  const got = await midi.rq1(at, nameLen, 1500);
+  const base = addrToInt(at);
+  let s = '';
+  for (let i = 0; i < nameLen; i++) s += String.fromCharCode(got.get(base + i) || 32);
+  return s.replace(/\s+$/, '');
+}
+
+const slotLabel = (n) => `${DEVICE.memory.userLabel(n)} “${(state.userNames[n] ?? '').trim() || '(empty)'}”`;
+
+// Store `entries` ([{ n, patch }]) into user memories, one after the other. The sound being edited
+// is kept and put back afterwards. Resolves with how many entries were stored.
+async function writeSlots(entries, title) {
+  const busy = $('#busyDlg');
+  $('#busyTitle').textContent = title;
+  $('#busyText').textContent = 'Do not unplug the unit or close the page.';
+  busy.showModal();
+  state.quiet = true;
+  loadSeq++; // stop any patch load still running
+  flushSend();
+  const keep = state.patch.clone();
+  const cur = state.source.kind === 'user' ? state.source.index : null;
+  let done = 0;
+  try {
+    for (const { n, patch } of entries) {
+      $('#busyText').textContent = `Writing ${DEVICE.memory.userLabel(n)} (${done + 1} of ${entries.length})…`;
+      await sendWholePatch(patch);
+      midi.dt1(DEVICE.commands.patchWrite, [(n >> 7) & 127, n & 127]);
+      await sleep(STORE_MS);
+      state.userNames[n] = patch.name;
+      done++;
+      const back = await readSlotName(n).catch(() => null);
+      if (back !== null && back !== patch.name.trim()) toast(`${DEVICE.memory.userLabel(n)} did not read back as written. Check the unit.`, true);
+    }
+  } catch (e) {
+    toast(e.message || String(e), true);
+  }
+  try {
+    const touched = entries.slice(0, done).some((x) => x.n === cur);
+    if (touched) {
+      await selectUserPatch(cur); // the open memory has new content: show it
+    } else {
+      if (cur !== null) {
+        state.pendingSelect = cur;
+        midi.dt1(DEVICE.memory.currentPatch, [(cur >> 7) & 127, cur & 127]);
+        await sleep(250);
+        setTimeout(() => { if (state.pendingSelect === cur) state.pendingSelect = null; }, 1000);
+      }
+      await sendWholePatch(keep); // put back the sound that was being edited, unsaved edits included
+      state.patch = keep;
+    }
+  } catch (e) {
+    toast(e.message || String(e), true);
+  }
+  busy.close();
+  setTimeout(() => { state.quiet = false; }, 600); // let the unit's own announcements pass
+  renderLibrary();
+  render();
+  return done;
+}
+
+function setUndo(u) {
+  state.undo = u;
+  $('#btnUndoXfer').hidden = !u;
+  if (u) $('#btnUndoXfer').title = `Undo: ${u.label}`;
+}
+
+async function transfer(mode, from, to) {
+  if (state.userNames.length < DEVICE.memory.userCount) { toast('Wait until all memory names are loaded', true); return; }
+  try {
+    const src = await readUserPatchDirect(from);
+    const dst = await readUserPatchDirect(to);
+    const label = mode === 'swap'
+      ? `swapped ${DEVICE.memory.userLabel(from)} and ${DEVICE.memory.userLabel(to)}`
+      : `copied ${DEVICE.memory.userLabel(from)} to ${DEVICE.memory.userLabel(to)}`;
+    // what each memory holds afterwards (swap writes both), and what it held before (for undo)
+    const entries = mode === 'swap' ? [{ n: to, patch: src }, { n: from, patch: dst }] : [{ n: to, patch: src }];
+    const before = mode === 'swap' ? [{ n: to, patch: dst }, { n: from, patch: src }] : [{ n: to, patch: dst }];
+    const done = await writeSlots(entries, mode === 'swap' ? 'Swapping memories' : 'Copying memory');
+    if (done === entries.length) {
+      setUndo({ label, entries: before, expect: entries.map((x) => ({ n: x.n, name: x.patch.name.trim() })) });
+      toast(`${label.charAt(0).toUpperCase()}${label.slice(1)}`);
+    } else if (done > 0) {
+      // stopped half way (swap): the first memory changed, so offer to put it back
+      setUndo({ label: 'partial swap', entries: before.slice(0, done), expect: entries.slice(0, done).map((x) => ({ n: x.n, name: x.patch.name.trim() })) });
+    }
+  } catch (e) { toast(e.message || String(e), true); }
+}
+
+async function undoTransfer() {
+  const u = state.undo;
+  if (!u || !state.connected) return;
+  try {
+    // Only undo if nothing touched those memories since (checked by name).
+    for (const { n, name } of u.expect) {
+      if ((await readSlotName(n)) !== name) {
+        setUndo(null);
+        toast(`${DEVICE.memory.userLabel(n)} changed since, so the undo was cancelled`, true);
+        return;
+      }
+    }
+    setUndo(null);
+    const done = await writeSlots(u.entries, 'Undoing');
+    if (done === u.entries.length) toast('Undone');
+  } catch (e) { toast(e.message || String(e), true); }
+}
+
+const xferMode = () => document.querySelector('input[name=xferMode]:checked').value;
+
+function updateXferSummary() {
+  const from = +$('#xferFrom').value; const to = +$('#xferTo').value;
+  const mode = xferMode();
+  const cur = state.source.kind === 'user' ? state.source.index : null;
+  const touched = cur !== null && (cur === to || (mode === 'swap' && cur === from));
+  let msg;
+  if (from === to) msg = 'Choose two different memories.';
+  else if (mode === 'swap') msg = `${slotLabel(from)} and ${slotLabel(to)} will exchange their contents.`;
+  else msg = `${slotLabel(from)} will be copied over ${slotLabel(to)}. ${DEVICE.memory.userLabel(to)} is replaced.`;
+  if (from !== to && touched) msg += ` ${DEVICE.memory.userLabel(cur)} is open in the editor: it is reloaded and unsaved edits to it are lost.`;
+  $('#xferSummary').textContent = msg;
+  $('#xferApply').disabled = from === to;
+}
+
+function openTransferDialog() {
+  const cur = state.source.kind === 'user' ? state.source.index : 0;
+  const fill = (sel, chosen) => sel.replaceChildren(...Array.from({ length: DEVICE.memory.userCount }, (_, i) => el('option', { value: i, selected: i === chosen },
+    `${DEVICE.memory.userLabel(i)}  ${state.userNames[i] ?? ''}`)));
+  fill($('#xferFrom'), cur);
+  fill($('#xferTo'), (cur + 1) % DEVICE.memory.userCount);
+  document.querySelector('input[name=xferMode][value=copy]').checked = true;
+  updateXferSummary();
+  $('#xferDlg').returnValue = ''; // so Esc never reuses a previous "ok"
+  $('#xferDlg').showModal();
+}
+
 // Demo mode: plug a simulated unit into the same MIDI path the real one uses.
 function startDemo() {
   if (!state.factory.length) { toast('Demo needs the factory presets from the setup step', true); return; }
@@ -482,6 +628,7 @@ function leaveDemo() {
   if (!state.demo) return;
   state.demo = false;
   state.connected = false;
+  setUndo(null);
   midi.select(null, null);
 }
 
@@ -513,6 +660,7 @@ async function connect() {
     const no = await midi.rq1(DEVICE.memory.currentPatch, 2, 1500).catch(() => null);
     state.patch = await readTemp();
     state.connected = true;
+    setUndo(null);
     let cur = null;
     if (no) { const v = [...no.values()]; cur = v[0] * 128 + (v[1] || 0); }
     state.source = sourceForNumber(cur);
@@ -530,6 +678,7 @@ async function connect() {
 // The unit tells us about changes made on its own panel.
 let resyncTimer;
 function onDeviceData(e) {
+  if (state.quiet) return; // a copy/swap is running: its own messages are not panel changes
   const { start, bytes } = e.detail;
   if (start === addrToInt(DEVICE.memory.currentPatch)) {
     // The unit announces every patch change, including the ones this editor asked for.
@@ -831,12 +980,23 @@ async function main() {
     try {
       flushSend();
       midi.dt1(DEVICE.commands.patchWrite, [(n >> 7) & 127, n & 127]);
+      setUndo(null); // the memories it covered may have changed
       state.userNames[n] = state.patch.name;
       state.source = userSource(n);
       render();
       toast(`Written to ${DEVICE.memory.userLabel(n)}`);
     } catch (e) { toast(e.message, true); }
   });
+
+  $('#btnXfer').addEventListener('click', openTransferDialog);
+  $('#btnUndoXfer').addEventListener('click', undoTransfer);
+  for (const id of ['#xferFrom', '#xferTo']) $(id).addEventListener('change', updateXferSummary);
+  document.querySelectorAll('input[name=xferMode]').forEach((r) => r.addEventListener('change', updateXferSummary));
+  $('#xferDlg').addEventListener('close', () => {
+    if ($('#xferDlg').returnValue !== 'ok') return;
+    transfer(xferMode(), +$('#xferFrom').value, +$('#xferTo').value);
+  });
+  $('#busyDlg').addEventListener('cancel', (e) => e.preventDefault()); // Esc must not close it mid-write
 
   window.addEventListener('beforeunload', () => { if (state.connected) try { midi.dt1(DEVICE.commands.editorMode, [0]); } catch { /* closing */ } });
 
